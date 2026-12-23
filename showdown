@@ -1,0 +1,999 @@
+
+import React, { useEffect, useRef, useState } from "react";
+import Peer, { DataConnection } from "peerjs";
+
+type Role = "CARD" | "CHALLENGE" | "CONTESTANT";
+type Phase = "LOBBY" | "CARDS" | "CHALLENGES" | "PERFORM" | "RESULTS" | "FINISHED";
+type ChallengeType = "VOICE" | "DRAWING" | "TEXT";
+
+type Player = {
+  id: string;
+  name: string;
+  role: Role;
+  card: string;
+  challenge: string;
+  challengeType: ChallengeType;
+  submission: string;
+};
+
+type GameState = {
+  room: string;
+  phase: Phase;
+  round: number;
+  rule: string;
+  players: Player[];
+  selectedChallenge: string;
+  selectedType: ChallengeType;
+  selectedCreator: string;
+  result: string;
+  winner: string;
+};
+
+const RULES = [
+  "Your challenge must make someone say a specific word.",
+  "Your challenge must make someone sing something.",
+  "Your challenge must make someone use a funny voice.",
+  "Your challenge must involve inventing something.",
+  "Your challenge must involve telling a story.",
+  "Your challenge must make someone name five things.",
+  "Your challenge must involve describing something.",
+  "Your challenge must involve making up a commercial.",
+  "Your challenge must involve pretending to be a reporter.",
+  "Your challenge must involve creating something imaginary.",
+  "Your challenge must make someone explain something creatively.",
+  "Your challenge must involve making up a new holiday."
+];
+
+const emptyGame = (): GameState => ({
+  room: "",
+  phase: "LOBBY",
+  round: 1,
+  rule: "",
+  players: [],
+  selectedChallenge: "",
+  selectedType: "TEXT",
+  selectedCreator: "",
+  result: "",
+  winner: ""
+});
+
+function isValidPlayerCount(count: number) {
+  return count >= 3 && count <= 11 && count % 2 === 1;
+}
+
+function getRoleSequence(count: number): Role[] {
+  const makers = (count - 1) / 2;
+  return [
+    ...Array(makers).fill("CARD"),
+    ...Array(makers).fill("CHALLENGE"),
+    "CONTESTANT"
+  ];
+}
+
+const roleName = (role: Role) => {
+  if (role === "CARD") return "CARD MAKER";
+  if (role === "CHALLENGE") return "CHALLENGE MAKER";
+  return "CONTESTANT";
+};
+
+const roleColor = (role: Role) => {
+  if (role === "CARD") return "#ffbd59";
+  if (role === "CHALLENGE") return "#75a7ff";
+  return "#ed75b1";
+};
+
+function makePin() {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+function App() {
+  const [screen, setScreen] = useState<"HOME" | "JOIN" | "GAME">("HOME");
+  const [game, setGame] = useState<GameState>(emptyGame());
+  const [name, setName] = useState("");
+  const [pin, setPin] = useState("");
+  const [myId, setMyId] = useState("");
+  const [isHost, setIsHost] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [challengeText, setChallengeText] = useState("");
+  const [cardText, setCardText] = useState("");
+  const [answerText, setAnswerText] = useState("");
+  const [challengeType, setChallengeType] = useState<ChallengeType>("TEXT");
+  const [recording, setRecording] = useState(false);
+  const [audioReady, setAudioReady] = useState("");
+  const [drawingColor, setDrawingColor] = useState("#111111");
+  const [brushSize, setBrushSize] = useState(5);
+
+  const peerRef = useRef<Peer | null>(null);
+  const connectionRef = useRef<DataConnection | null>(null);
+  const connectionsRef = useRef<Map<string, DataConnection>>(new Map());
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawingRef = useRef(false);
+
+  const me = game.players.find(p => p.id === myId);
+  const contestant = game.players.find(p => p.role === "CONTESTANT");
+
+  const broadcast = (state: GameState) => {
+    connectionsRef.current.forEach(connection => {
+      if (connection.open) {
+        connection.send({ kind: "STATE", state });
+      }
+    });
+  };
+
+  function handleHostAction(playerId: string, action: any) {
+    setGame(previous => {
+      const player = previous.players.find(p => p.id === playerId);
+      if (!player) return previous;
+
+      let next: GameState = {
+        ...previous,
+        players: [...previous.players]
+      };
+
+      if (action.type === "CARD") {
+        if (previous.phase !== "CARDS" || player.role !== "CARD") {
+          return previous;
+        }
+
+        next.players = previous.players.map(p =>
+          p.id === playerId
+            ? { ...p, card: String(action.value || "").slice(0, 120) }
+            : p
+        );
+
+        const cardMakers = next.players.filter(p => p.role === "CARD");
+        const finished = cardMakers.filter(p => p.card.trim());
+
+        if (cardMakers.length > 0 && finished.length === cardMakers.length) {
+          next.phase = "CHALLENGES";
+        }
+      }
+
+      if (action.type === "CHALLENGE") {
+        if (previous.phase !== "CHALLENGES" || player.role !== "CHALLENGE") {
+          return previous;
+        }
+
+        next.players = previous.players.map(p =>
+          p.id === playerId
+            ? {
+                ...p,
+                challenge: String(action.value || "").slice(0, 180),
+                challengeType: action.challengeType as ChallengeType
+              }
+            : p
+        );
+
+        const makers = next.players.filter(p => p.role === "CHALLENGE");
+        const finished = makers.filter(p => p.challenge.trim());
+
+        if (makers.length > 0 && finished.length === makers.length) {
+          const selected = finished[Math.floor(Math.random() * finished.length)];
+          next.selectedChallenge = selected.challenge;
+          next.selectedType = selected.challengeType;
+          next.selectedCreator = selected.name;
+          next.phase = "PERFORM";
+        }
+      }
+
+      if (action.type === "RESULT") {
+        if (previous.phase !== "PERFORM" || player.role !== "CONTESTANT") {
+          return previous;
+        }
+
+        next.result = String(action.value || "");
+        next.winner = player.name;
+        next.phase = "RESULTS";
+      }
+
+      broadcast(next);
+      return next;
+    });
+  }
+
+  const sendToHost = (action: any) => {
+    if (isHost) {
+      handleHostAction(myId, action);
+    } else {
+      connectionRef.current?.send({
+        kind: "ACTION",
+        playerId: myId,
+        action
+      });
+    }
+  };
+
+  function createHost() {
+    if (!name.trim()) {
+      setNotice("Enter your name first.");
+      return;
+    }
+
+    const peer = new Peer(makePin());
+    peerRef.current = peer;
+    setNotice("Creating your room...");
+
+    peer.on("open", id => {
+      setMyId("host");
+      setIsHost(true);
+      setConnected(true);
+
+      const initial = emptyGame();
+      initial.room = id;
+      initial.players = [{
+        id: "host",
+        name: name.trim().slice(0, 18),
+        role: "CARD",
+        card: "",
+        challenge: "",
+        challengeType: "TEXT",
+        submission: ""
+      }];
+
+      setGame(initial);
+      setScreen("GAME");
+      setNotice("");
+
+      peer.on("connection", connection => {
+        connectionsRef.current.set(connection.peer, connection);
+
+        connection.on("data", (data: any) => {
+          if (data?.kind === "JOIN") {
+            setGame(previous => {
+              if (previous.players.some(p => p.id === connection.peer)) {
+                connection.send({ kind: "STATE", state: previous });
+                return previous;
+              }
+
+              if (previous.phase !== "LOBBY") {
+                connection.send({
+                  kind: "ERROR",
+                  message: "This game has already started."
+                });
+                return previous;
+              }
+
+              if (previous.players.length >= 11) {
+                connection.send({
+                  kind: "ERROR",
+                  message: "This room is full."
+                });
+                return previous;
+              }
+
+              const next: GameState = {
+                ...previous,
+                players: [
+                  ...previous.players,
+                  {
+                    id: connection.peer,
+                    name: String(data.name || "Player").slice(0, 18),
+                    role: "CARD",
+                    card: "",
+                    challenge: "",
+                    challengeType: "TEXT",
+                    submission: ""
+                  }
+                ]
+              };
+
+              broadcast(next);
+              connection.send({ kind: "STATE", state: next });
+              return next;
+            });
+          }
+
+          if (data?.kind === "ACTION") {
+            handleHostAction(data.playerId, data.action);
+          }
+        });
+
+        connection.on("close", () => {
+          connectionsRef.current.delete(connection.peer);
+
+          setGame(previous => {
+            const next = {
+              ...previous,
+              players: previous.players.filter(p => p.id !== connection.peer)
+            };
+            broadcast(next);
+            return next;
+          });
+        });
+      });
+    });
+
+    peer.on("error", error => {
+      setNotice("Room error: " + error.message);
+    });
+  }
+
+  function joinRoom() {
+    if (!name.trim() || pin.length !== 4) {
+      setNotice("Enter your name and the 4-digit room PIN.");
+      return;
+    }
+
+    const peer = new Peer();
+    peerRef.current = peer;
+    setNotice("Connecting to room...");
+
+    peer.on("open", id => {
+      setMyId(id);
+
+      const connection = peer.connect(pin, { reliable: true });
+      connectionRef.current = connection;
+
+      connection.on("open", () => {
+        connection.send({
+          kind: "JOIN",
+          name: name.trim().slice(0, 18)
+        });
+        setConnected(true);
+      });
+
+      connection.on("data", (data: any) => {
+        if (data?.kind === "STATE") {
+          setGame(data.state);
+          setScreen("GAME");
+          setNotice("");
+        }
+
+        if (data?.kind === "ERROR") {
+          setNotice(data.message);
+          setScreen("JOIN");
+          setConnected(false);
+        }
+      });
+
+      connection.on("error", () => {
+        setNotice("Couldn't connect. Check the room PIN.");
+      });
+
+      connection.on("close", () => {
+        setConnected(false);
+        setNotice("You were disconnected from the room.");
+      });
+    });
+
+    peer.on("error", error => {
+      setNotice(error.message);
+    });
+  }
+
+  function startGame() {
+    if (!isHost) return;
+
+    if (!isValidPlayerCount(game.players.length)) {
+      setNotice("You need 3, 5, 7, 9, or 11 players to start.");
+      return;
+    }
+
+    beginRound(1);
+  }
+
+  function beginRound(roundNumber: number) {
+    if (!isValidPlayerCount(game.players.length)) {
+      setNotice("The room needs an odd number of players from 3 to 11.");
+      return;
+    }
+
+    const randomRule = RULES[Math.floor(Math.random() * RULES.length)];
+    const sequence = getRoleSequence(game.players.length);
+
+    const players = game.players.map((player, index) => ({
+      ...player,
+      role: sequence[(index + roundNumber - 1) % game.players.length],
+      card: "",
+      challenge: "",
+      challengeType: "TEXT" as ChallengeType,
+      submission: ""
+    }));
+
+    const next: GameState = {
+      ...game,
+      phase: "CARDS",
+      round: roundNumber,
+      rule: randomRule,
+      players,
+      selectedChallenge: "",
+      selectedType: "TEXT",
+      selectedCreator: "",
+      result: "",
+      winner: ""
+    };
+
+    setGame(next);
+    broadcast(next);
+    setCardText("");
+    setChallengeText("");
+    setAnswerText("");
+    setAudioReady("");
+    setChallengeType("TEXT");
+    setNotice("");
+  }
+
+  function nextRound() {
+    if (!isHost) return;
+
+    if (game.round >= game.players.length) {
+      const next = { ...game, phase: "FINISHED" as Phase };
+      setGame(next);
+      broadcast(next);
+      return;
+    }
+
+    beginRound(game.round + 1);
+  }
+
+  function backToLobby() {
+    if (!isHost) return;
+
+    const next: GameState = {
+      ...emptyGame(),
+      room: game.room,
+      players: game.players.map(p => ({
+        ...p,
+        role: "CARD" as Role,
+        card: "",
+        challenge: "",
+        challengeType: "TEXT" as ChallengeType,
+        submission: ""
+      }))
+    };
+
+    setGame(next);
+    broadcast(next);
+  }
+
+  function startRecording() {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setNotice("Microphone recording is not supported in this browser.");
+      return;
+    }
+
+    navigator.mediaDevices.getUserMedia({ audio: true })
+      .then(stream => {
+        streamRef.current = stream;
+        const recorder = new MediaRecorder(stream);
+        recorderRef.current = recorder;
+        const chunks: BlobPart[] = [];
+
+        recorder.ondataavailable = event => {
+          if (event.data.size > 0) chunks.push(event.data);
+        };
+
+        recorder.onstop = () => {
+          const blob = new Blob(chunks, {
+            type: recorder.mimeType || "audio/webm"
+          });
+          const reader = new FileReader();
+
+          reader.onloadend = () => {
+            setAudioReady(String(reader.result || ""));
+            stream.getTracks().forEach(track => track.stop());
+            setRecording(false);
+            setNotice("");
+          };
+
+          reader.readAsDataURL(blob);
+        };
+
+        recorder.start();
+        setRecording(true);
+        setNotice("Recording...");
+      })
+      .catch(() => setNotice("Please allow microphone access to record."));
+  }
+
+  function stopRecording() {
+    if (recorderRef.current?.state === "recording") {
+      recorderRef.current.stop();
+    }
+  }
+
+  function submitResult() {
+    if (game.selectedType === "VOICE") {
+      if (!audioReady) {
+        setNotice("Record your voice before submitting.");
+        return;
+      }
+      sendToHost({ type: "RESULT", value: audioReady });
+    } else if (game.selectedType === "DRAWING") {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      sendToHost({ type: "RESULT", value: canvas.toDataURL("image/png") });
+    } else {
+      if (!answerText.trim()) {
+        setNotice("Write your answer first.");
+        return;
+      }
+      sendToHost({ type: "RESULT", value: answerText.trim() });
+    }
+
+    setNotice("");
+  }
+
+  function getCardForChallengeMaker(player: Player) {
+    const cards = game.players.filter(p => p.role === "CARD");
+    const makers = game.players.filter(p => p.role === "CHALLENGE");
+    const index = makers.findIndex(p => p.id === player.id);
+    return cards[index]?.card || "No card found";
+  }
+
+  function drawStart(event: React.PointerEvent<HTMLCanvasElement>) {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    drawingRef.current = true;
+    canvas.setPointerCapture(event.pointerId);
+
+    const rect = canvas.getBoundingClientRect();
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.beginPath();
+    ctx.moveTo(
+      (event.clientX - rect.left) * (canvas.width / rect.width),
+      (event.clientY - rect.top) * (canvas.height / rect.height)
+    );
+  }
+
+  function drawMove(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (!drawingRef.current) return;
+
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.lineWidth = brushSize;
+    ctx.lineCap = "round";
+    ctx.strokeStyle = drawingColor;
+    ctx.lineTo(
+      (event.clientX - rect.left) * (canvas.width / rect.width),
+      (event.clientY - rect.top) * (canvas.height / rect.height)
+    );
+    ctx.stroke();
+  }
+
+  function drawEnd() {
+    drawingRef.current = false;
+  }
+
+  function clearDrawing() {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (canvas && ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  useEffect(() => {
+    return () => {
+      peerRef.current?.destroy();
+      streamRef.current?.getTracks().forEach(track => track.stop());
+    };
+  }, []);
+
+  const css = `
+    @import url('https://fonts.googleapis.com/css2?family=Londrina+Solid:wght@300;400;900&display=swap');
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #111; }
+    button, input, textarea { font: inherit; }
+    button { cursor: pointer; }
+    .sd-app {
+      min-height: 100vh; padding: 24px 16px 50px; color: #17172a;
+      font-family: 'Londrina Solid', cursive;
+      background-color: #536fc0;
+      background-image: repeating-linear-gradient(135deg,
+        #536fc0 0px, #536fc0 34px, #425ca8 34px, #425ca8 68px);
+    }
+    .sd-wrap { max-width: 760px; margin: auto; }
+    .sd-logo {
+      color: white; text-align: center; font-size: clamp(58px, 12vw, 104px);
+      line-height: .95; letter-spacing: 2px; text-shadow: 5px 6px 0 #263b79;
+      margin: 20px 0 8px;
+    }
+    .sd-subtitle { text-align: center; color: white; font-size: 22px; margin-bottom: 28px; }
+    .sd-panel {
+      background: #fff; border: 4px solid #17172a; border-radius: 4px;
+      padding: 24px; box-shadow: 7px 8px 0 #263b79; margin: 18px 0;
+    }
+    .sd-title { font-size: 34px; margin: 0 0 14px; }
+    .sd-small { color: #555; font-size: 18px; }
+    .sd-input, .sd-textarea {
+      width: 100%; padding: 13px 14px; border: 3px solid #17172a;
+      background: white; color: #17172a; border-radius: 2px;
+      font-size: 21px; outline: none;
+    }
+    .sd-textarea { min-height: 115px; resize: vertical; }
+    .sd-btn {
+      border: 3px solid #17172a; border-radius: 3px; padding: 12px 18px;
+      background: #ed75b1; color: #17172a; font-size: 23px;
+      box-shadow: 4px 4px 0 #17172a; width: 100%; margin-top: 12px;
+    }
+    .sd-btn:active { transform: translate(3px,3px); box-shadow: 1px 1px 0 #17172a; }
+    .sd-btn.secondary { background: #f6c75b; }
+    .sd-btn.blue { background: #8db4ff; }
+    .sd-btn:disabled { opacity: .5; cursor: not-allowed; }
+    .sd-pin { display: flex; justify-content: center; gap: 9px; margin: 18px 0; }
+    .sd-pin input {
+      width: 58px; height: 68px; text-align: center; font-size: 38px;
+      border: 4px solid #17172a; border-radius: 3px; background: white;
+      color: #17172a; font-family: 'Londrina Solid', cursive;
+    }
+    .sd-player {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; border: 2px solid #17172a; padding: 12px;
+      margin: 9px 0; background: #f3f3f3; font-size: 22px;
+    }
+    .sd-role { padding: 5px 9px; border: 2px solid #17172a; font-size: 15px; }
+    .sd-rule {
+      border: 4px solid #17172a; background: #f6c75b; padding: 20px;
+      font-size: 27px; margin: 15px 0; text-align: center;
+    }
+    .sd-code { font-size: 40px; letter-spacing: 9px; text-align: center; }
+    .sd-center { text-align: center; }
+    .sd-type-grid { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; }
+    .sd-type {
+      border: 3px solid #17172a; background: #eee; padding: 15px 5px;
+      font-size: 22px; text-align: center;
+    }
+    .sd-type.active { background: #f6c75b; box-shadow: 3px 3px 0 #17172a; }
+    .sd-canvas {
+      width: 100%; height: 300px; border: 3px solid #17172a;
+      background: white; touch-action: none; display: block;
+    }
+    .sd-error { color: #a30036; font-size: 19px; text-align: center; }
+    @media(max-width:480px) {
+      .sd-panel { padding: 17px; }
+      .sd-pin { gap: 5px; }
+      .sd-pin input { width: 53px; height: 62px; }
+      .sd-type-grid { gap: 5px; }
+    }
+  `;
+
+  return (
+    <div className="sd-app">
+      <style>{css}</style>
+      <div className="sd-wrap">
+        <div className="sd-logo">SHOWDOWN</div>
+        <div className="sd-subtitle">MAKE IT. CHALLENGE IT. SHOW IT.</div>
+
+        {screen === "HOME" && (
+          <div className="sd-panel">
+            <h2 className="sd-title sd-center">WELCOME TO SHOWDOWN</h2>
+            <p className="sd-small sd-center">
+              Join your friends and take on the challenges.
+            </p>
+            <input
+              className="sd-input"
+              placeholder="Your player name"
+              maxLength={18}
+              value={name}
+              onChange={e => setName(e.target.value)}
+            />
+            <button className="sd-btn" onClick={createHost}>HOST A GAME</button>
+            <button className="sd-btn secondary" onClick={() => setScreen("JOIN")}>
+              JOIN A GAME
+            </button>
+            {notice && <p className="sd-error">{notice}</p>}
+          </div>
+        )}
+
+        {screen === "JOIN" && (
+          <div className="sd-panel">
+            <h2 className="sd-title sd-center">JOIN A GAME</h2>
+            <p className="sd-small sd-center">Enter the four-digit room code.</p>
+            <input
+              className="sd-input"
+              placeholder="Your player name"
+              maxLength={18}
+              value={name}
+              onChange={e => setName(e.target.value)}
+            />
+            <div className="sd-pin">
+              {[0, 1, 2, 3].map(index => (
+                <input
+                  key={index}
+                  maxLength={1}
+                  inputMode="numeric"
+                  value={pin[index] || ""}
+                  onChange={e => {
+                    const digit = e.target.value.replace(/\D/g, "").slice(-1);
+                    const next = pin.split("");
+                    next[index] = digit;
+                    setPin(next.join("").slice(0, 4));
+                    if (digit && index < 3) {
+                      document.getElementById("pin-" + (index + 1))?.focus();
+                    }
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === "Backspace" && !pin[index] && index > 0) {
+                      document.getElementById("pin-" + (index - 1))?.focus();
+                    }
+                  }}
+                  id={"pin-" + index}
+                />
+              ))}
+            </div>
+            <button className="sd-btn" onClick={joinRoom}>JOIN ROOM</button>
+            <button className="sd-btn secondary" onClick={() => setScreen("HOME")}>
+              BACK
+            </button>
+            {notice && <p className="sd-error">{notice}</p>}
+          </div>
+        )}
+
+        {screen === "GAME" && (
+          <>
+            <div className="sd-panel">
+              <div className="sd-center">
+                <div className="sd-small">ROOM PIN</div>
+                <div className="sd-code">{game.room}</div>
+                <div className="sd-small">
+                  {isHost ? "HOST" : connected ? "CONNECTED" : "CONNECTING"}
+                </div>
+              </div>
+
+              {game.phase === "LOBBY" && (
+                <>
+                  <h2 className="sd-title">PLAYER LOBBY</h2>
+                  <p className="sd-small">
+                    Waiting for 3–11 players. The player count must be odd.
+                  </p>
+                  {game.players.map((player, index) => (
+                    <div className="sd-player" key={player.id}>
+                      <span>{index + 1}. {player.name}</span>
+                      {player.id === "host" && <span className="sd-role">HOST</span>}
+                    </div>
+                  ))}
+                  <p className="sd-small">{game.players.length}/11 PLAYERS</p>
+                  {isHost && (
+                    <button
+                      className="sd-btn"
+                      disabled={!isValidPlayerCount(game.players.length)}
+                      onClick={startGame}
+                    >
+                      START SHOWDOWN
+                    </button>
+                  )}
+                  {!isHost && (
+                    <p className="sd-center sd-small">Waiting for the host to start...</p>
+                  )}
+                </>
+              )}
+
+              {game.phase !== "LOBBY" && game.phase !== "FINISHED" && (
+                <>
+                  <div className="sd-center">
+                    <div className="sd-small">
+                      ROUND {game.round} OF {game.players.length}
+                    </div>
+                    <h2 className="sd-title">SHOWDOWN!</h2>
+                  </div>
+                  <div className="sd-rule">
+                    <div className="sd-small">THIS ROUND'S RULE</div>
+                    {game.rule}
+                  </div>
+                  <h3 className="sd-title">PLAYER ROLES</h3>
+                  {game.players.map(player => (
+                    <div className="sd-player" key={player.id}>
+                      <span>{player.name}</span>
+                      <span className="sd-role" style={{ background: roleColor(player.role) }}>
+                        {roleName(player.role)}
+                      </span>
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {game.phase === "CARDS" && me?.role === "CARD" && (
+                <>
+                  <h2 className="sd-title">MAKE YOUR CARD</h2>
+                  <p className="sd-small">
+                    You're a Card Maker. Create a card idea for the Challenge Makers.
+                  </p>
+                  <textarea
+                    className="sd-textarea"
+                    placeholder="Example: A pizza, a superhero, a school..."
+                    value={cardText}
+                    maxLength={120}
+                    onChange={e => setCardText(e.target.value)}
+                  />
+                  <button className="sd-btn" onClick={() => {
+                    if (!cardText.trim()) return setNotice("Write your card first.");
+                    sendToHost({ type: "CARD", value: cardText.trim() });
+                    setCardText("");
+                    setNotice("Card submitted!");
+                  }}>
+                    SUBMIT CARD
+                  </button>
+                </>
+              )}
+
+              {game.phase === "CARDS" && me?.role !== "CARD" && (
+                <p className="sd-center sd-small">Waiting for the Card Makers to finish...</p>
+              )}
+
+              {game.phase === "CHALLENGES" && me?.role === "CHALLENGE" && (
+                <>
+                  <h2 className="sd-title">MAKE A CHALLENGE</h2>
+                  <p className="sd-small">Turn this card into a challenge:</p>
+                  <div className="sd-rule">{getCardForChallengeMaker(me)}</div>
+                  <p className="sd-small">Choose the challenge type:</p>
+                  <div className="sd-type-grid">
+                    {(["VOICE", "DRAWING", "TEXT"] as ChallengeType[]).map(type => (
+                      <button
+                        key={type}
+                        className={"sd-type " + (challengeType === type ? "active" : "")}
+                        onClick={() => setChallengeType(type)}
+                      >
+                        {type === "VOICE" ? "🎤" : type === "DRAWING" ? "🖼" : "🖍"}
+                        <br />{type}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    className="sd-textarea"
+                    style={{ marginTop: 15 }}
+                    placeholder="Write the challenge..."
+                    value={challengeText}
+                    maxLength={180}
+                    onChange={e => setChallengeText(e.target.value)}
+                  />
+                  <button className="sd-btn" onClick={() => {
+                    if (!challengeText.trim()) return setNotice("Write your challenge first.");
+                    sendToHost({
+                      type: "CHALLENGE",
+                      value: challengeText.trim(),
+                      challengeType
+                    });
+                    setChallengeText("");
+                    setNotice("Challenge submitted!");
+                  }}>
+                    SUBMIT CHALLENGE
+                  </button>
+                </>
+              )}
+
+              {game.phase === "CHALLENGES" && me?.role !== "CHALLENGE" && (
+                <p className="sd-center sd-small">Waiting for the Challenge Makers...</p>
+              )}
+
+              {game.phase === "PERFORM" && me?.role === "CONTESTANT" && (
+                <>
+                  <h2 className="sd-title">YOU'RE THE CONTESTANT!</h2>
+                  <div className="sd-rule">{game.selectedChallenge}</div>
+                  <p className="sd-small">Challenge type: {game.selectedType}</p>
+
+                  {game.selectedType === "TEXT" && (
+                    <textarea
+                      className="sd-textarea"
+                      placeholder="Write your answer..."
+                      value={answerText}
+                      onChange={e => setAnswerText(e.target.value)}
+                    />
+                  )}
+
+                  {game.selectedType === "VOICE" && (
+                    <>
+                      <p className="sd-small">Record your voice challenge.</p>
+                      <button className="sd-btn secondary" onClick={recording ? stopRecording : startRecording}>
+                        {recording ? "STOP RECORDING" : "START RECORDING"}
+                      </button>
+                      {audioReady && <p>Recording ready! You can submit it.</p>}
+                      {audioReady && <audio controls src={audioReady} style={{ width: "100%" }} />}
+                    </>
+                  )}
+
+                  {game.selectedType === "DRAWING" && (
+                    <>
+                      <p className="sd-small">Draw your answer below!</p>
+                      <div style={{ display: "flex", gap: 8, margin: "10px 0", flexWrap: "wrap" }}>
+                        {["#111111", "#e53935", "#1976d2", "#43a047", "#ffb300", "#9c27b0", "#ffffff"].map(color => (
+                          <button
+                            key={color}
+                            onClick={() => setDrawingColor(color)}
+                            style={{
+                              width: 30,
+                              height: 30,
+                              background: color,
+                              border: drawingColor === color ? "4px solid #ed75b1" : "2px solid #17172a"
+                            }}
+                          />
+                        ))}
+                        <button className="sd-btn secondary" style={{ width: "auto", margin: 0 }} onClick={clearDrawing}>
+                          CLEAR
+                        </button>
+                      </div>
+                      <input
+                        type="range"
+                        min="2"
+                        max="20"
+                        value={brushSize}
+                        onChange={e => setBrushSize(Number(e.target.value))}
+                      />
+                      <canvas
+                        ref={canvasRef}
+                        className="sd-canvas"
+                        width={700}
+                        height={400}
+                        onPointerDown={drawStart}
+                        onPointerMove={drawMove}
+                        onPointerUp={drawEnd}
+                        onPointerCancel={drawEnd}
+                      />
+                    </>
+                  )}
+
+                  <button className="sd-btn" onClick={submitResult}>SUBMIT MY RESULT</button>
+                </>
+              )}
+
+              {game.phase === "PERFORM" && me?.role !== "CONTESTANT" && (
+                <div className="sd-center">
+                  <h2 className="sd-title">{contestant?.name} IS UP!</h2>
+                  <p className="sd-small">The contestant is completing their challenge.</p>
+                  {game.selectedType === "VOICE" && <p>🎤 Voice challenge</p>}
+                  {game.selectedType === "DRAWING" && <p>🎨 Drawing challenge</p>}
+                  {game.selectedType === "TEXT" && <p>✏️ Text challenge</p>}
+                </div>
+              )}
+
+              {game.phase === "RESULTS" && (
+                <>
+                  <h2 className="sd-title sd-center">RESULTS!</h2>
+                  <div className="sd-rule">{game.selectedChallenge}</div>
+                  <h2 className="sd-center">{game.winner}</h2>
+                  {game.selectedType === "VOICE" && (
+                    <audio controls src={game.result} style={{ width: "100%" }} />
+                  )}
+                  {game.selectedType === "DRAWING" && (
+                    <img src={game.result} alt="Contestant drawing" style={{ width: "100%", border: "3px solid #17172a" }} />
+                  )}
+                  {game.selectedType === "TEXT" && (
+                    <div className="sd-rule">{game.result}</div>
+                  )}
+                  <p className="sd-small">Challenge created by {game.selectedCreator}.</p>
+                  {isHost && (
+                    <button className="sd-btn" onClick={nextRound}>
+                      {game.round >= game.players.length ? "FINISH GAME" : "NEXT ROUND"}
+                    </button>
+                  )}
+                  {!isHost && <p className="sd-center sd-small">Waiting for the host...</p>}
+                </>
+              )}
+
+              {game.phase === "FINISHED" && (
+                <>
+                  <h2 className="sd-title sd-center">SHOWDOWN COMPLETE!</h2>
+                  <p className="sd-center">Everyone got a chance to take the stage!</p>
+                  {isHost && (
+                    <button className="sd-btn" onClick={backToLobby}>BACK TO LOBBY</button>
+                  )}
+                </>
+              )}
+
+              {notice && <p className="sd-error">{notice}</p>}
+            </div>
+
+            <div className="sd-center" style={{ color: "white", fontSize: 19 }}>
+              {me ? `Playing as ${me.name}` : "Connecting..."}
+            </div>
+          </>
+        )}
+
+        <div className="sd-center" style={{ color: "white", marginTop: 30, fontSize: 17 }}>
+          SHOWDOWN · PARTY GAME
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default App;
